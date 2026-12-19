@@ -14,6 +14,7 @@ import time
 from datetime import datetime, timezone
 
 import feed
+import geo
 from engine import FEE_RATE, START_CASH, Market, replay
 from strategy import StepBuyer
 
@@ -44,8 +45,8 @@ def load_csv(path):
     return candles
 
 
-def default_strategy():
-    return StepBuyer()
+def default_strategy(risk_scale=1.0):
+    return StepBuyer(risk_scale=risk_scale)
 
 
 def run(end_ts, strategy, source="auto", candles_file=None):
@@ -65,13 +66,15 @@ def run(end_ts, strategy, source="auto", candles_file=None):
     return replay(market, strategy, first=first), label
 
 
-def print_report(result, label, run_ts, strategy, out=sys.stdout):
+def print_report(result, label, run_ts, strategy, out=sys.stdout, geo_note=None):
     w = out.write
     w("BTC paper-trading bot - replay of the last %d hours\n" % WINDOW_HOURS)
     w("Run at:    %s UTC\n" % utc(run_ts))
     w("Window:    %s UTC -> %s UTC\n" % (utc(result.window_start_ts), utc(result.window_end_ts)))
     w("Feed:      %s, 1-minute candles (%d candles)\n" % (label, result.candles_used))
     w("Strategy:  %s\n" % strategy.name)
+    if geo_note:
+        w("Geo switch: %s\n" % geo_note)
     w("Start:     %s USD, fee %.1f%% on every buy and every sell\n\n" % (
         format(result.start_cash, ",.2f"), FEE_RATE * 100))
 
@@ -112,15 +115,24 @@ def main(argv=None):
     parser.add_argument("--source", default="auto", choices=["auto", "coinbase", "binance"],
                         help="price feed (default: Coinbase, then Binance)")
     parser.add_argument("--candles-file", help="read candles from a CSV file instead of the network")
+    parser.add_argument("--geo", action="store_true",
+                        help="optional geopolitics switch: half size after a large move in gold (see geo.py)")
     args = parser.parse_args(argv)
 
     run_ts = int(time.time())
     end_ts = parse_time(args.end) if args.end else run_ts
     end_ts -= end_ts % MINUTE
 
-    strategy = default_strategy()
+    geo_note, risk_scale = None, 1.0
+    if args.geo:
+        change = geo.fetch_change(end_ts - WINDOW_HOURS * 3600)
+        geo_note = geo.describe(change)
+        if geo.is_stress(change):
+            risk_scale = geo.RISK_SCALE
+
+    strategy = default_strategy(risk_scale)
     result, label = run(end_ts, strategy, source=args.source, candles_file=args.candles_file)
-    print_report(result, label, run_ts, strategy)
+    print_report(result, label, run_ts, strategy, geo_note=geo_note)
     return 0
 
 

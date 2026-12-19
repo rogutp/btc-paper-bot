@@ -3,6 +3,7 @@
 
     python3 backtest.py              # last 90 days, a new 24-hour window every hour
     python3 backtest.py --sweep      # the same for variants of the strategy (takes a minute)
+    python3 backtest.py --geo        # with the optional geopolitics switch (see geo.py)
 
 Each window is replayed exactly as bot.py replays the last 24 hours. A window
 "passes" when it meets all three conditions of the task: profitable after
@@ -17,6 +18,7 @@ import statistics
 import sys
 from datetime import datetime, timezone
 
+import geo
 import history
 from engine import Market, replay
 from strategy import StepBuyer
@@ -39,10 +41,24 @@ def make_windows(market, step, first_allowed=0):
     return out
 
 
-def evaluate(market, strategy, windows):
-    """Replay every window. Returns one Result per window."""
+def evaluate(market, strategy, windows, gold=None):
+    """Replay every window. Returns one Result per window.
+
+    With `gold` (geo.GoldPrices) the geopolitics switch is on: a window that
+    starts after a large move in gold is traded at half size.
+    """
     strategy.prepare(market)
-    return [replay(market, strategy, first=first, last=last) for first, last in windows]
+    if gold is None:
+        return [replay(market, strategy, first=first, last=last) for first, last in windows]
+    careful = StepBuyer(risk_scale=geo.RISK_SCALE)
+    careful.prepare(market)
+    results = []
+    for first, last in windows:
+        stress = geo.is_stress(gold.change_before(market.ts[first]))
+        result = replay(market, careful if stress else strategy, first=first, last=last)
+        result.geo_stress = stress
+        results.append(result)
+    return results
 
 
 def stats(results):
@@ -141,6 +157,8 @@ def main(argv=None):
                         help="size of the newest part reported separately (default 30)")
     parser.add_argument("--sweep", action="store_true",
                         help="compare variants of the strategy instead of the detailed report")
+    parser.add_argument("--geo", action="store_true",
+                        help="turn on the optional geopolitics switch (downloads gold prices too)")
     args = parser.parse_args(argv)
 
     strategy = StepBuyer()
@@ -164,9 +182,21 @@ def main(argv=None):
         sweep(market, older_w, recent_w)
         return 0
 
-    results = evaluate(market, strategy, windows)
+    gold = None
+    if args.geo:
+        gold = geo.GoldPrices(history.update(args.days + warmup_days + 2, path=history.GOLD_PATH,
+                                             product=geo.PRODUCT))
+    results = evaluate(market, strategy, windows, gold=gold)
     older = [r for r in results if r.window_end_ts <= split_ts]
     recent = [r for r in results if r.window_start_ts >= split_ts]
+    if args.geo:
+        stress = [r for r in results if r.geo_stress]
+        calm = [r for r in results if not r.geo_stress]
+        print("Geopolitics switch ON: half size when gold moved more than %.1f%% in the %d h "
+              "before the window\n" % (100 * geo.THRESHOLD, geo.LOOKBACK_HOURS))
+        if stress and calm:
+            print_stats("Windows after a large gold move (traded at half size)", stress)
+            print_stats("Windows after a quiet day in gold (normal size)", calm)
     print_stats("ALL %d days" % args.days, results)
     if older and recent:
         print_stats("Older part (used for choosing parameters)", older)

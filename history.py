@@ -1,4 +1,4 @@
-"""Local cache of 1-minute candles for back-testing (data/btcusd_1m.csv)."""
+"""Local cache of 1-minute candles for back-testing (data/*.csv, not committed)."""
 
 import csv
 import os
@@ -7,7 +7,9 @@ import time
 
 import feed
 
-DEFAULT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "btcusd_1m.csv")
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+DEFAULT_PATH = os.path.join(DATA_DIR, "btcusd_1m.csv")
+GOLD_PATH = os.path.join(DATA_DIR, "paxgusd_1m.csv")
 MINUTE = 60
 
 
@@ -29,8 +31,17 @@ def write(candles, path=DEFAULT_PATH):
         writer.writerows(candles)
 
 
-def update(days, path=DEFAULT_PATH, source="coinbase", quiet=False):
-    """Make sure the cache covers the last `days` days; download what is missing."""
+def update(days, path=DEFAULT_PATH, source="coinbase", quiet=False, product=None):
+    """Make sure the cache covers the last `days` days; download what is missing.
+
+    `product` picks another Coinbase market than BTC-USD (used for gold, PAXG-USD).
+    """
+    if product:
+        def fetch(start, end, progress=None):
+            return feed.fetch_coinbase(start, end, product=product, progress=progress)
+    else:
+        fetch = feed.SOURCES[source][1]
+    name = product or source
     now = int(time.time())
     now -= now % MINUTE
     wanted_start = now - days * 86400
@@ -50,10 +61,10 @@ def update(days, path=DEFAULT_PATH, source="coinbase", quiet=False):
 
         def progress(done_ts, start=start, total=total):
             if not quiet:
-                sys.stderr.write("\r  downloading %s: %3d%%" % (source, 100 * (done_ts - start) // total))
+                sys.stderr.write("\r  downloading %s: %3d%%" % (name, 100 * (done_ts - start) // total))
                 sys.stderr.flush()
 
-        for candle in feed.SOURCES[source][1](start, end, progress=progress):
+        for candle in fetch(start, end, progress=progress):
             by_ts[candle[0]] = candle
         if not quiet:
             sys.stderr.write("\n")
