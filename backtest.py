@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 
 import history
 from engine import Market, replay
-from strategy import DipBuyer
+from strategy import StepBuyer
 
 WINDOW = 24 * 60   # candles per window
 
@@ -94,7 +94,7 @@ def main(argv=None):
                         help="size of the newest part reported separately (default 30)")
     args = parser.parse_args(argv)
 
-    strategy = DipBuyer()
+    strategy = StepBuyer()
     warmup_days = 1 + strategy.warmup_minutes // 1440
     candles = history.update(args.days + warmup_days)
     market = Market(candles)

@@ -1,84 +1,68 @@
 """Trading strategies.
 
-A strategy answers one question, asked by the engine at the close of a candle
-while the account holds no BTC: "do you want to buy now?".
+A strategy is asked two things by the engine:
+
+* at the close of every candle: "any orders?"  -> decide()
+* while it holds BTC: "at what price do you sell everything?" -> limit_price()
+
 It may only read market data up to the candle it is asked about.
 """
 
-from collections import deque
-
-from engine import Order
+from engine import Buy, SellAll
 
 
 class Strategy:
     """Base class. Holds cash and never trades."""
 
     name = "hold cash"
-    warmup_minutes = 0   # history needed before the window, for indicators only
+    warmup_minutes = 0   # history needed before the window (none: no indicators)
 
     def prepare(self, market):
         """Called once with all candles before the replay starts."""
         self.market = market
 
-    def entry(self, i, session):
-        """Return an engine.Order to buy at the next open, or None.
+    def decide(self, i, account, minutes_left):
+        """Orders to fill at the next open: a list of engine.Buy / engine.SellAll.
 
-        `i` is the index of the candle that has just closed; `session` is an
-        engine.Session with the number of closed trades, the profit so far and
-        the minutes left in the window.
+        `i` is the index of the candle that has just closed.
         """
+        return []
+
+    def limit_price(self, account):
+        """Price of the resting "sell everything" order, or None for no order."""
         return None
 
 
-def rolling_max(values, window):
-    """Highest of the last `window` values at each position (including it)."""
-    out, queue = [], deque()   # queue holds indexes; their values decrease
-    for i, value in enumerate(values):
-        while queue and values[queue[-1]] <= value:
-            queue.pop()
-        queue.append(i)
-        if queue[0] <= i - window:
-            queue.popleft()
-        out.append(values[queue[0]])
-    return out
+class StepBuyer(Strategy):
+    """Buy in steps as the price falls, sell everything at a small profit, then stop.
 
+    1. Start: buy `first_fraction` of the balance in `first_lots` equal lots,
+       one per minute.
+    2. Each time the price closes another `step` below the first buy price,
+       buy one more lot of `step_fraction` of the balance (at most `steps` times).
+       Buying lower pulls the average cost down, so a smaller rebound is
+       enough to get back above it.
+    3. Keep one limit order: sell everything at the price where the whole
+       account is `target_usd` above its starting balance, fees included.
+       When it fills, the day is green and the bot stops trading.
+    4. Loss limit: if the account is `max_loss_usd` below its starting balance
+       at a candle close, sell everything and stop for the day.
+    5. Whatever is still open at the end of the window is sold.
 
-class DipBuyer(Strategy):
-    """Buy after a sharp short-term drop, sell on the rebound.
-
-    Buy  when the last close is at least `dip` below the highest close of the
-         last `lookback_min` minutes and the last candle closed up (the fall
-         has paused).
-    Sell at +`take_profit` (limit order), or when a candle closes `stop_loss`
-         below the entry, or after `max_hold_min` minutes, or at the end of
-         the window - whichever comes first.
-
-    The task needs at least `min_trades` closed trades and a flat account at
-    the end. If the signal has not produced enough trades when time is running
-    out, the bot makes the missing trades as short, small "filler" trades.
-    Signal trades are only opened while there is still time to finish them
-    and the fillers that might be needed afterwards.
+    Every lot is one trade, so the first step alone gives the 5 trades the
+    task asks for. There are no indicators and no price forecasts.
     """
 
-    name = "buy the dip, sell the rebound"
+    name = "buy in steps on the way down, sell all at a small profit, stop"
 
-    # signal
-    lookback_min = 30
-    dip = 0.005
-    require_up_candle = True
-    # exits
-    take_profit = 0.004
-    stop_loss = 0.010
-    max_hold_min = 180
-    # sizing and pacing
-    fraction = 1.0                # share of cash used by a signal trade
-    cooldown_min = 5              # wait after a winning exit
-    cooldown_after_loss_min = 30  # wait after a losing exit
-    # task rules
-    min_trades = 5
-    filler_fraction = 0.10
-    filler_hold_min = 10
-    filler_margin_min = 10
+    first_fraction = 0.20    # share of the starting balance bought at the start
+    first_lots = 5           # ... split into this many lots, one per minute
+    steps = 4                # further buys on the way down
+    step = 0.005             # one more buy for every 0.5% below the first buy price
+    step_fraction = 0.20     # share of the starting balance per further buy
+    target_usd = 2.0         # sell everything when the account is this much up
+    max_loss_usd = 300.0     # sell everything when the account is this much down (None: off)
+    risk_scale = 1.0         # multiplies every lot size (1.0 = normal, 0.5 = half risk)
 
     def __init__(self, **overrides):
         for key, value in overrides.items():
@@ -86,39 +70,31 @@ class DipBuyer(Strategy):
                 raise TypeError("unknown parameter: %s" % key)
             setattr(self, key, value)
 
-    @property
-    def warmup_minutes(self):
-        return self.lookback_min
+    def decide(self, i, account, minutes_left):
+        if account.trades and not account.lots:
+            return []                                    # sold everything earlier: done for the day
 
-    def prepare(self, market):
-        self.market = market
-        self.recent_high = rolling_max(market.close, self.lookback_min)
-        self.signal_order = Order(self.fraction, self.take_profit, self.stop_loss,
-                                  self.max_hold_min, "signal")
-        self.filler_order = Order(self.filler_fraction, self.take_profit, self.stop_loss,
-                                  self.filler_hold_min, "filler")
-
-    def entry(self, i, session):
-        missing = self.min_trades - session.trades
-        filler_minutes = self.filler_hold_min + 1
-
-        # Out of time for the required number of trades: make them now.
-        if missing > 0 and session.minutes_left <= missing * filler_minutes + self.filler_margin_min:
-            return self.filler_order
-
-        # A signal trade needs time for its own worst case plus later fillers.
-        needed_after = max(0, missing - 1) * filler_minutes + self.filler_margin_min
-        if session.minutes_left < self.max_hold_min + 1 + needed_after:
-            return None
-
-        if session.last_exit_index >= 0:
-            wait = self.cooldown_after_loss_min if session.last_exit_pnl < 0 else self.cooldown_min
-            if i - session.last_exit_index < wait:
-                return None
+        bought = len(account.lots)
+        if bought < self.first_lots:                     # still building the first position
+            usd = account.start_cash * self.first_fraction * self.risk_scale / self.first_lots
+            return [Buy(usd, "start %d/%d" % (bought + 1, self.first_lots))]
 
         close = self.market.close[i]
-        if close > self.recent_high[i] * (1.0 - self.dip):
-            return None
-        if self.require_up_candle and close <= self.market.open[i]:
-            return None
-        return self.signal_order
+        if self.max_loss_usd is not None and \
+                account.value_if_sold(close) <= account.start_cash - self.max_loss_usd:
+            return [SellAll("loss limit")]
+
+        orders = []
+        first_price = account.lots[0].buy_price
+        steps_done = bought - self.first_lots
+        while steps_done < self.steps and close <= first_price * (1.0 - self.step * (steps_done + 1)):
+            steps_done += 1
+            usd = account.start_cash * self.step_fraction * self.risk_scale
+            orders.append(Buy(usd, "step %d/%d, -%.1f%%" % (steps_done, self.steps,
+                                                           100 * self.step * steps_done)))
+        return orders
+
+    def limit_price(self, account):
+        if len(account.lots) < self.first_lots:
+            return None                                  # first position not complete yet
+        return account.price_for_profit(self.target_usd)

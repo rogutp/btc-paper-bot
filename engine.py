@@ -5,11 +5,16 @@ bot would see them, and keeps the paper account. Rules it enforces:
 
 * Decisions are made at the close of a candle, from data up to that close.
 * A market order decided at a close is filled at the open of the next candle.
-* A take-profit is a resting limit order: it fills at its price when a later
-  candle trades at or above it.
+* A position can be built from several buys ("lots"). Every lot is one trade:
+  it has its own buy and it is closed by a sell.
+* The strategy may keep one resting limit order: "sell everything at price P".
+  It fills at P when a candle trades at or above P. After a buy the order
+  starts working from the next candle (the candle's high may have come before
+  the bot could place the order - so that candle is not used).
 * Every buy and every sell pays the fee (0.1% of the traded amount).
-* Long only: it can only sell BTC it has bought. No leverage.
-* At the last candle of the window any open position is sold at the close.
+* Long only: it can only sell BTC it has bought. No leverage: it can only
+  spend cash it has.
+* At the last candle of the window everything still open is sold at the close.
 """
 
 from collections import namedtuple
@@ -18,31 +23,59 @@ FEE_RATE = 0.001        # 0.1% on every buy and every sell
 START_CASH = 10_000.0   # paper USD
 MINUTE = 60
 
+# A closed trade: one buy and the sell that closed it.
 Trade = namedtuple(
     "Trade",
     "buy_ts buy_price sell_ts sell_price size_btc fees_usd pnl_usd tag reason",
 )
 
-# What a strategy returns when it wants to buy.
-#   fraction       share of the current cash to spend (0..1], fee included
-#   take_profit    limit sell this far above the entry price (0.004 = +0.4%)
-#   stop_loss      sell at market when a candle closes this far below the entry
-#   max_hold_min   sell at market after this many minutes
-#   tag            free text shown in the trade list
-Order = namedtuple("Order", "fraction take_profit stop_loss max_hold_min tag")
+# An open lot. cost_usd is what left the account: BTC value plus the buy fee.
+Lot = namedtuple("Lot", "buy_ts buy_price btc cost_usd fee_usd tag")
+
+# Orders a strategy can return. Both are filled at the open of the next candle.
+Buy = namedtuple("Buy", "usd tag")          # spend this many USD, fee included
+SellAll = namedtuple("SellAll", "reason")   # sell every open lot
 
 
-class Session:
-    """What the strategy is told about the run so far (updated by the engine)."""
+class Account:
+    """Paper account: cash, open lots and closed trades."""
 
-    __slots__ = ("trades", "pnl_usd", "minutes_left", "last_exit_index", "last_exit_pnl")
+    def __init__(self, start_cash=START_CASH, fee_rate=FEE_RATE):
+        self.start_cash = start_cash
+        self.fee_rate = fee_rate
+        self.cash = start_cash
+        self.lots = []
+        self.trades = []
 
-    def __init__(self):
-        self.trades = 0             # closed trades so far
-        self.pnl_usd = 0.0          # realised profit or loss so far, after fees
-        self.minutes_left = 0       # minutes from this candle close to the end of the window
-        self.last_exit_index = -1   # candle index of the last sell (-1: none yet)
-        self.last_exit_pnl = 0.0    # profit or loss of the last closed trade
+    @property
+    def btc(self):
+        return sum(lot.btc for lot in self.lots)
+
+    def value_if_sold(self, price):
+        """Account value in USD if everything were sold at `price`, sell fee paid."""
+        return self.cash + self.btc * price * (1.0 - self.fee_rate)
+
+    def price_for_profit(self, profit_usd):
+        """Price at which selling everything leaves start_cash + profit_usd."""
+        return (self.start_cash + profit_usd - self.cash) / (self.btc * (1.0 - self.fee_rate))
+
+    def buy(self, ts, price, usd, tag=""):
+        usd = min(usd, self.cash)                 # no leverage
+        if usd <= 0.0:
+            return
+        btc = usd / (price * (1.0 + self.fee_rate))
+        self.cash -= usd
+        self.lots.append(Lot(ts, price, btc, usd, usd - btc * price, tag))
+
+    def sell_all(self, ts, price, reason):
+        for lot in self.lots:
+            proceeds = lot.btc * price
+            fee = proceeds * self.fee_rate
+            self.cash += proceeds - fee
+            self.trades.append(Trade(lot.buy_ts, lot.buy_price, ts, price, lot.btc,
+                                     lot.fee_usd + fee, proceeds - fee - lot.cost_usd,
+                                     lot.tag, reason))
+        self.lots = []
 
 
 class Market:
@@ -101,9 +134,14 @@ def replay(market, strategy, first=0, last=None, start_cash=START_CASH, fee_rate
            window_end_ts=None):
     """Trade candles first..last (inclusive) and return a Result.
 
-    `strategy.entry(i, session)` is called at the close of candle i while the
-    account is flat. It may look at market data up to index i only, and
-    returns an Order or None.
+    At the close of every candle i the engine calls
+        strategy.decide(i, account, minutes_left)  -> list of Buy / SellAll
+    The strategy may look at market data up to index i only.
+
+    After the orders are filled at the next open the engine asks
+        strategy.limit_price(account)              -> price or None
+    for the resting "sell everything" limit order. It gets the account only,
+    no market data, so the limit cannot depend on the candle it may fill in.
     """
     ts, open_, high, close = market.ts, market.open, market.high, market.close
     if last is None:
@@ -111,86 +149,41 @@ def replay(market, strategy, first=0, last=None, start_cash=START_CASH, fee_rate
     if window_end_ts is None:
         window_end_ts = ts[last] + MINUTE
 
-    cash = start_cash
-    btc = 0.0
-    trades = []
-    session = Session()
-
-    # open position
-    entry_ts = entry_price = buy_fee = 0.0
-    take_profit_price = stop_price = 0.0
-    deadline_ts = 0
-    tag = ""
-
-    pending_buy = None    # Order decided at the previous close
-    pending_sell = None   # exit reason decided at the previous close
+    account = Account(start_cash, fee_rate)
+    orders = []   # decided at the previous close
 
     for i in range(first, last + 1):
         t = ts[i]
 
         # 1. Market orders decided at the previous close fill at this open.
-        if pending_sell is not None:
-            price = open_[i]
-            proceeds = btc * price
-            fee = proceeds * fee_rate
-            cash += proceeds - fee
-            trades.append(Trade(entry_ts, entry_price, t, price, btc, buy_fee + fee,
-                                proceeds - fee - btc * entry_price - buy_fee, tag, pending_sell))
-            btc = 0.0
-            pending_sell = None
-        elif pending_buy is not None:
-            order = pending_buy
-            price = open_[i]
-            budget = cash * order.fraction
-            btc = budget / (price * (1.0 + fee_rate))
-            buy_fee = btc * price * fee_rate
-            cash -= btc * price + buy_fee
-            entry_ts, entry_price, tag = t, price, order.tag
-            take_profit_price = price * (1.0 + order.take_profit)
-            stop_price = price * (1.0 - order.stop_loss)
-            deadline_ts = t + order.max_hold_min * MINUTE
-            pending_buy = None
+        lots_before = len(account.lots)
+        for order in orders:
+            if isinstance(order, SellAll):
+                account.sell_all(t, open_[i], order.reason)
+            elif i < last:                      # a buy on the last candle would be pointless
+                account.buy(t, open_[i], order.usd, order.tag)
+        orders = []
+        bought_now = len(account.lots) > lots_before
 
-        # 2. Resting take-profit limit order.
-        if btc > 0.0 and high[i] >= take_profit_price:
-            price = take_profit_price
-            proceeds = btc * price
-            fee = proceeds * fee_rate
-            cash += proceeds - fee
-            trades.append(Trade(entry_ts, entry_price, t, price, btc, buy_fee + fee,
-                                proceeds - fee - btc * entry_price - buy_fee, tag, "take-profit"))
-            btc = 0.0
+        # 2. Resting limit order: sell everything at the strategy's price.
+        if account.lots and not bought_now:
+            limit = strategy.limit_price(account)
+            if limit is not None and high[i] >= limit:
+                account.sell_all(t, limit, "profit target")
 
         # 3. Last candle of the window: sell whatever is open at the close.
         if i == last:
-            if btc > 0.0:
-                price = close[i]
-                proceeds = btc * price
-                fee = proceeds * fee_rate
-                cash += proceeds - fee
-                trades.append(Trade(entry_ts, entry_price, t + MINUTE, price, btc, buy_fee + fee,
-                                    proceeds - fee - btc * entry_price - buy_fee, tag, "end of window"))
-                btc = 0.0
+            if account.lots:
+                account.sell_all(t + MINUTE, close[i], "end of window")
             break
 
         # 4. Decisions at the close of this candle.
-        if btc > 0.0:
-            if close[i] <= stop_price:
-                pending_sell = "stop-loss"
-            elif t + MINUTE >= deadline_ts:
-                pending_sell = "time limit"
-        else:
-            if len(trades) != session.trades:          # a position was closed on this candle
-                session.trades = len(trades)
-                session.pnl_usd = cash - start_cash
-                session.last_exit_index = i
-                session.last_exit_pnl = trades[-1].pnl_usd
-            session.minutes_left = (window_end_ts - (t + MINUTE)) // MINUTE
-            pending_buy = strategy.entry(i, session)
+        minutes_left = (window_end_ts - (t + MINUTE)) // MINUTE
+        orders = strategy.decide(i, account, minutes_left) or []
 
     # Buy-and-hold over the same candles, paying the same fees.
     held = start_cash / (open_[first] * (1.0 + fee_rate))
     buy_hold_cash = held * close[last] * (1.0 - fee_rate)
 
-    return Result(trades, start_cash, cash, btc, buy_hold_cash,
+    return Result(account.trades, start_cash, account.cash, account.btc, buy_hold_cash,
                   ts[first], window_end_ts, last - first + 1)

@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 
 import feed
 from engine import FEE_RATE, START_CASH, Market, replay
-from strategy import DipBuyer
+from strategy import StepBuyer
 
 WINDOW_HOURS = 24
 MINUTE = 60
@@ -45,7 +45,7 @@ def load_csv(path):
 
 
 def default_strategy():
-    return DipBuyer()
+    return StepBuyer()
 
 
 def run(end_ts, strategy, source="auto", candles_file=None):
