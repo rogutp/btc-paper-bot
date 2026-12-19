@@ -2,6 +2,7 @@
 """Back-test: replay many 24-hour windows from the recent past.
 
     python3 backtest.py              # last 90 days, a new 24-hour window every hour
+    python3 backtest.py --sweep      # the same for variants of the strategy (takes a minute)
 
 Each window is replayed exactly as bot.py replays the last 24 hours. A window
 "passes" when it meets all three conditions of the task: profitable after
@@ -14,7 +15,6 @@ independent samples: 90 days give about 2,100 windows but only 90 separate days.
 import argparse
 import statistics
 import sys
-import time
 from datetime import datetime, timezone
 
 import history
@@ -86,12 +86,61 @@ def print_stats(title, results, out=sys.stdout):
     return s
 
 
+# Variants compared by --sweep: (group, label, strategy parameters).
+VARIANTS = [
+    ("How the position is built (target 2 USD, loss limit 300 USD)", [
+        ("all at once at the start (100%)", dict(first_fraction=1.0, steps=0)),
+        ("50% at the start + 50% at -1.0%", dict(first_fraction=0.5, steps=1, step=0.010, step_fraction=0.5)),
+        ("20% + 4 x 20% every 0.25%", dict(step=0.0025)),
+        ("20% + 4 x 20% every 0.5%   <- used", dict()),
+        ("20% + 4 x 20% every 1.0%", dict(step=0.010)),
+        ("20% + 4 x 20% every 2.0%", dict(step=0.020)),
+        ("10% + 9 x 10% every 0.5%", dict(first_fraction=0.1, steps=9, step_fraction=0.1)),
+        ("20% + 8 x 10% every 0.25%", dict(steps=8, step=0.0025, step_fraction=0.1)),
+    ]),
+    ("Profit target (account profit at which everything is sold)", [
+        ("1 USD", dict(target_usd=1.0)),
+        ("2 USD   <- used", dict()),
+        ("5 USD", dict(target_usd=5.0)),
+        ("10 USD", dict(target_usd=10.0)),
+        ("20 USD", dict(target_usd=20.0)),
+        ("50 USD", dict(target_usd=50.0)),
+    ]),
+    ("Loss limit (account loss at which everything is sold)", [
+        ("none", dict(max_loss_usd=None)),
+        ("500 USD", dict(max_loss_usd=500.0)),
+        ("300 USD   <- used", dict()),
+        ("200 USD", dict(max_loss_usd=200.0)),
+        ("100 USD", dict(max_loss_usd=100.0)),
+    ]),
+]
+
+
+def sweep(market, older, recent, out=sys.stdout):
+    """Pass rate of each variant on the older windows and on the newest ones."""
+    row = "  %-36s %7s %9s %9s   %7s %9s %9s\n"
+    for group, variants in VARIANTS:
+        out.write("%s\n" % group)
+        out.write(row % ("", "PASS", "mean", "worst", "PASS", "mean", "worst"))
+        out.write(row % ("", "older", "profit", "window", "newest", "profit", "window"))
+        for label, params in variants:
+            cells = []
+            for windows in (older, recent):
+                s = stats(evaluate(market, StepBuyer(**params), windows))
+                cells += ["%.1f%%" % s["pass_rate"], "%+.3f%%" % s["mean"], "%+.2f%%" % s["worst"]]
+            out.write(row % ((label,) + tuple(cells)))
+            out.flush()
+        out.write("\n")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--days", type=int, default=90, help="days of history (default 90)")
     parser.add_argument("--step", type=int, default=60, help="minutes between window starts (default 60)")
     parser.add_argument("--recent-days", type=int, default=30,
                         help="size of the newest part reported separately (default 30)")
+    parser.add_argument("--sweep", action="store_true",
+                        help="compare variants of the strategy instead of the detailed report")
     args = parser.parse_args(argv)
 
     strategy = StepBuyer()
@@ -100,13 +149,22 @@ def main(argv=None):
     market = Market(candles)
     windows = make_windows(market, args.step, first_allowed=warmup_days * 1440)
 
-    started = time.time()
-    results = evaluate(market, strategy, windows)
-    print("Strategy: %s" % strategy.name)
-    print("History:  %d one-minute candles, %s -> %s UTC  (%.0f s)\n" % (
-        len(market), utc(market.ts[0]), utc(market.ts[-1] + 60), time.time() - started))
-
     split_ts = market.ts[-1] + 60 - args.recent_days * 86400
+    print("Strategy: %s" % strategy.name)
+    print("History:  %d one-minute candles, %s -> %s UTC" % (
+        len(market), utc(market.ts[0]), utc(market.ts[-1] + 60)))
+    print("Windows:  %d of 24 hours, a new one every %d minutes\n" % (len(windows), args.step))
+
+    if args.sweep:
+        older_w = [w for w in windows if market.ts[w[1]] + 60 <= split_ts]
+        recent_w = [w for w in windows if market.ts[w[0]] >= split_ts]
+        print("older  = %d windows ending before %s UTC (parameters were chosen on these)" % (
+            len(older_w), utc(split_ts)))
+        print("newest = %d windows after it (not used for choosing)\n" % len(recent_w))
+        sweep(market, older_w, recent_w)
+        return 0
+
+    results = evaluate(market, strategy, windows)
     older = [r for r in results if r.window_end_ts <= split_ts]
     recent = [r for r in results if r.window_start_ts >= split_ts]
     print_stats("ALL %d days" % args.days, results)
