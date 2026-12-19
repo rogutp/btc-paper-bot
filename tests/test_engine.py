@@ -25,8 +25,8 @@ class BuyAt(Strategy):
     def __init__(self, index, order):
         self.index, self.order = index, order
 
-    def entry(self, i, trades_done, pnl_usd, minutes_left):
-        return self.order if i == self.index and trades_done == 0 else None
+    def entry(self, i, session):
+        return self.order if i == self.index and session.trades == 0 else None
 
 
 ORDER = Order(fraction=1.0, take_profit=0.01, stop_loss=0.02, max_hold_min=1000, tag="test")

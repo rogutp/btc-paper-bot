@@ -32,6 +32,19 @@ Trade = namedtuple(
 Order = namedtuple("Order", "fraction take_profit stop_loss max_hold_min tag")
 
 
+class Session:
+    """What the strategy is told about the run so far (updated by the engine)."""
+
+    __slots__ = ("trades", "pnl_usd", "minutes_left", "last_exit_index", "last_exit_pnl")
+
+    def __init__(self):
+        self.trades = 0             # closed trades so far
+        self.pnl_usd = 0.0          # realised profit or loss so far, after fees
+        self.minutes_left = 0       # minutes from this candle close to the end of the window
+        self.last_exit_index = -1   # candle index of the last sell (-1: none yet)
+        self.last_exit_pnl = 0.0    # profit or loss of the last closed trade
+
+
 class Market:
     """Candles split into columns, oldest first."""
 
@@ -84,21 +97,24 @@ class Result:
         return all(ok for _, ok in self.checks())
 
 
-def replay(market, strategy, first=0, last=None, start_cash=START_CASH, fee_rate=FEE_RATE):
+def replay(market, strategy, first=0, last=None, start_cash=START_CASH, fee_rate=FEE_RATE,
+           window_end_ts=None):
     """Trade candles first..last (inclusive) and return a Result.
 
-    `strategy.entry(i, trades_done, pnl_usd, minutes_left)` is called at the
-    close of candle i while the account is flat. It may look at market data
-    up to index i only, and returns an Order or None.
+    `strategy.entry(i, session)` is called at the close of candle i while the
+    account is flat. It may look at market data up to index i only, and
+    returns an Order or None.
     """
     ts, open_, high, close = market.ts, market.open, market.high, market.close
     if last is None:
         last = len(ts) - 1
-    window_end_ts = ts[last] + MINUTE
+    if window_end_ts is None:
+        window_end_ts = ts[last] + MINUTE
 
     cash = start_cash
     btc = 0.0
     trades = []
+    session = Session()
 
     # open position
     entry_ts = entry_price = buy_fee = 0.0
@@ -164,8 +180,13 @@ def replay(market, strategy, first=0, last=None, start_cash=START_CASH, fee_rate
             elif t + MINUTE >= deadline_ts:
                 pending_sell = "time limit"
         else:
-            minutes_left = (window_end_ts - (t + MINUTE)) // MINUTE
-            pending_buy = strategy.entry(i, len(trades), cash - start_cash, minutes_left)
+            if len(trades) != session.trades:          # a position was closed on this candle
+                session.trades = len(trades)
+                session.pnl_usd = cash - start_cash
+                session.last_exit_index = i
+                session.last_exit_pnl = trades[-1].pnl_usd
+            session.minutes_left = (window_end_ts - (t + MINUTE)) // MINUTE
+            pending_buy = strategy.entry(i, session)
 
     # Buy-and-hold over the same candles, paying the same fees.
     held = start_cash / (open_[first] * (1.0 + fee_rate))
