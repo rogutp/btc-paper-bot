@@ -28,6 +28,7 @@ python3 bot.py --target 10                # a bigger profit target (reached less
 python3 bot.py --geo                      # optional geopolitics switch, see below
 python3 backtest.py                       # 90 days of 24-hour windows (first run downloads a few minutes)
 python3 backtest.py --sweep               # the same for variants of the strategy
+python3 backtest.py --target 0            # no profit target: hold until the end of the window
 python3 -m unittest discover -s tests     # 20 checks of the rules
 ```
 
@@ -121,6 +122,10 @@ point from run to run):
 The step spacing has a flat top between 0.25% and 0.5-1.0%, so the result does
 not hang on one lucky number. The target is the real dial: more profit per
 day means fewer green days.
+
+Without any target (`python3 backtest.py --target 0`, hold until the end of
+the window) the pass rate is about 50% and the average result is -0.34% per
+window: on a day like my own run below it makes +5%, on most days it loses.
 
 Tried and dropped because they changed nothing I could measure: step size
 tied to recent volatility, buying a step only after an up candle, uneven step

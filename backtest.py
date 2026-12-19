@@ -4,6 +4,7 @@
     python3 backtest.py              # last 90 days, a new 24-hour window every hour
     python3 backtest.py --sweep      # the same for variants of the strategy (takes a minute)
     python3 backtest.py --geo        # with the optional geopolitics switch (see geo.py)
+    python3 backtest.py --target 10  # another profit target; --target 0 = no target, hold to the end
 
 Each window is replayed exactly as bot.py replays the last 24 hours. A window
 "passes" when it meets all three conditions of the task: profitable after
@@ -50,7 +51,7 @@ def evaluate(market, strategy, windows, gold=None):
     strategy.prepare(market)
     if gold is None:
         return [replay(market, strategy, first=first, last=last) for first, last in windows]
-    careful = StepBuyer(risk_scale=geo.RISK_SCALE)
+    careful = StepBuyer(risk_scale=geo.RISK_SCALE, target_usd=strategy.target_usd)
     careful.prepare(market)
     results = []
     for first, last in windows:
@@ -157,11 +158,17 @@ def main(argv=None):
                         help="size of the newest part reported separately (default 30)")
     parser.add_argument("--sweep", action="store_true",
                         help="compare variants of the strategy instead of the detailed report")
+    parser.add_argument("--target", type=float, metavar="USD",
+                        help="profit target in USD (default %.0f); 0 = no target, "
+                             "hold until the end of the window" % StepBuyer.target_usd)
     parser.add_argument("--geo", action="store_true",
                         help="turn on the optional geopolitics switch (downloads gold prices too)")
     args = parser.parse_args(argv)
 
-    strategy = StepBuyer()
+    params = {}
+    if args.target is not None:
+        params["target_usd"] = args.target if args.target > 0 else None
+    strategy = StepBuyer(**params)
     warmup_days = 1 + strategy.warmup_minutes // 1440
     candles = history.update(args.days + warmup_days)
     market = Market(candles)
@@ -169,6 +176,8 @@ def main(argv=None):
 
     split_ts = market.ts[-1] + 60 - args.recent_days * 86400
     print("Strategy: %s" % strategy.name)
+    print("Target:   %s" % ("+%.2f USD" % strategy.target_usd if strategy.target_usd is not None
+                            else "none (hold until the end of the window)"))
     print("History:  %d one-minute candles, %s -> %s UTC" % (
         len(market), utc(market.ts[0]), utc(market.ts[-1] + 60)))
     print("Windows:  %d of 24 hours, a new one every %d minutes\n" % (len(windows), args.step))

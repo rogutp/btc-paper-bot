@@ -60,7 +60,7 @@ class StepBuyer(Strategy):
     steps = 4                # further buys on the way down
     step = 0.005             # one more buy for every 0.5% below the first buy price
     step_fraction = 0.20     # share of the starting balance per further buy
-    target_usd = 2.0         # sell everything when the account is this much up
+    target_usd = 2.0         # sell everything when the account is this much up (None: no target)
     max_loss_usd = 300.0     # sell everything when the account is this much down (None: off)
     risk_scale = 1.0         # multiplies every lot size (1.0 = normal, 0.5 = half risk)
 
@@ -97,4 +97,6 @@ class StepBuyer(Strategy):
     def limit_price(self, account):
         if len(account.lots) < self.first_lots:
             return None                                  # first position not complete yet
+        if self.target_usd is None:
+            return None                                  # no target: hold until the end
         return account.price_for_profit(self.target_usd)

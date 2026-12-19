@@ -48,7 +48,7 @@ def load_csv(path):
 def default_strategy(risk_scale=1.0, target_usd=None):
     params = {"risk_scale": risk_scale}
     if target_usd is not None:
-        params["target_usd"] = target_usd
+        params["target_usd"] = target_usd if target_usd > 0 else None
     return StepBuyer(**params)
 
 
@@ -76,8 +76,9 @@ def print_report(result, label, run_ts, strategy, out=sys.stdout, geo_note=None)
     w("Window:    %s UTC -> %s UTC\n" % (utc(result.window_start_ts), utc(result.window_end_ts)))
     w("Feed:      %s, 1-minute candles (%d candles)\n" % (label, result.candles_used))
     w("Strategy:  %s\n" % strategy.name)
-    w("           target +%.2f USD for the day, loss limit %s\n" % (
-        strategy.target_usd,
+    w("           target %s, loss limit %s\n" % (
+        "+%.2f USD for the day" % strategy.target_usd if strategy.target_usd is not None
+        else "none (hold until the end)",
         "-%.0f USD" % strategy.max_loss_usd if strategy.max_loss_usd is not None else "off"))
     if geo_note:
         w("Geo:       %s\n" % geo_note)
@@ -123,7 +124,7 @@ def main(argv=None):
     parser.add_argument("--candles-file", help="read candles from a CSV file instead of the network")
     parser.add_argument("--target", type=float, metavar="USD",
                         help="profit target for the day in USD (default %.0f); a bigger target "
-                             "is reached less often" % StepBuyer.target_usd)
+                             "is reached less often; 0 = no target" % StepBuyer.target_usd)
     parser.add_argument("--geo", action="store_true",
                         help="optional geopolitics switch: half size after a large move in gold (see geo.py)")
     args = parser.parse_args(argv)
