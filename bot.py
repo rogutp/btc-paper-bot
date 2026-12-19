@@ -45,8 +45,11 @@ def load_csv(path):
     return candles
 
 
-def default_strategy(risk_scale=1.0):
-    return StepBuyer(risk_scale=risk_scale)
+def default_strategy(risk_scale=1.0, target_usd=None):
+    params = {"risk_scale": risk_scale}
+    if target_usd is not None:
+        params["target_usd"] = target_usd
+    return StepBuyer(**params)
 
 
 def run(end_ts, strategy, source="auto", candles_file=None):
@@ -73,8 +76,11 @@ def print_report(result, label, run_ts, strategy, out=sys.stdout, geo_note=None)
     w("Window:    %s UTC -> %s UTC\n" % (utc(result.window_start_ts), utc(result.window_end_ts)))
     w("Feed:      %s, 1-minute candles (%d candles)\n" % (label, result.candles_used))
     w("Strategy:  %s\n" % strategy.name)
+    w("           target +%.2f USD for the day, loss limit %s\n" % (
+        strategy.target_usd,
+        "-%.0f USD" % strategy.max_loss_usd if strategy.max_loss_usd is not None else "off"))
     if geo_note:
-        w("Geo switch: %s\n" % geo_note)
+        w("Geo:       %s\n" % geo_note)
     w("Start:     %s USD, fee %.1f%% on every buy and every sell\n\n" % (
         format(result.start_cash, ",.2f"), FEE_RATE * 100))
 
@@ -115,6 +121,9 @@ def main(argv=None):
     parser.add_argument("--source", default="auto", choices=["auto", "coinbase", "binance"],
                         help="price feed (default: Coinbase, then Binance)")
     parser.add_argument("--candles-file", help="read candles from a CSV file instead of the network")
+    parser.add_argument("--target", type=float, metavar="USD",
+                        help="profit target for the day in USD (default %.0f); a bigger target "
+                             "is reached less often" % StepBuyer.target_usd)
     parser.add_argument("--geo", action="store_true",
                         help="optional geopolitics switch: half size after a large move in gold (see geo.py)")
     args = parser.parse_args(argv)
@@ -130,7 +139,7 @@ def main(argv=None):
         if geo.is_stress(change):
             risk_scale = geo.RISK_SCALE
 
-    strategy = default_strategy(risk_scale)
+    strategy = default_strategy(risk_scale, args.target)
     result, label = run(end_ts, strategy, source=args.source, candles_file=args.candles_file)
     print_report(result, label, run_ts, strategy, geo_note=geo_note)
     return 0
